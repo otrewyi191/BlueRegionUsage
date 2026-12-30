@@ -19,7 +19,10 @@ const child = spawn(process.platform === 'win32' ? 'python' : 'python3', ['-u', 
 ].join('\n')], { env, cwd: fileURLToPath(new URL('../functions/ops/', import.meta.url)),
   stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
 process.on('exit', () => child.kill());
-child.on('exit', code => process.exit(code ?? 1));
+child.on('exit', code => {
+  // Cleanup intentionally signals Python. Preserve the result of the Node checks.
+  if (!child.killed) process.exit(code || 1);
+});
 const lines = createInterface({ input: child.stdout });
 const [port] = await once(lines, 'line');
 if (!/^\d+$/.test(port)) throw new Error('Could not start mock gateway');
