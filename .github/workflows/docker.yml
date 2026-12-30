@@ -40,8 +40,8 @@ jobs:
           docker compose config --quiet
           docker build -t usage:test .
           docker run --name usage-test -d --read-only --cap-drop ALL -e API_KEY -p 127.0.0.1:18787:8787 usage:test
-          trap 'docker rm -f usage-test' EXIT
-          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:18787/healthz
+          trap 'docker logs usage-test && docker rm -f usage-test' EXIT
+          curl -fsS --retry 12 --retry-all-errors --retry-delay 1 --max-time 3 http://127.0.0.1:18787/healthz
           curl -fsS http://127.0.0.1:18787/ | grep '/echarts.min.js'
           test "$(curl -fsS http://127.0.0.1:18787/config.js)" = "window.BRU_SERVER = true;"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18787/.env)" = 404
