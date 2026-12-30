@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import { createApp, DEFAULT_GATEWAY } from '../server.mjs';
+import { createApp, DEFAULT_GATEWAY, UPSTREAM_TIMEOUT_MS } from '../server.mjs';
 
 const secret = 'unit-test-key-not-valid';
-async function start(t, request) {
-  const app = createApp({ apiKey: secret, request });
+async function start(t, request, options = {}) {
+  const app = createApp({ apiKey: secret, request, ...options });
   app.listen(0, '127.0.0.1');
   await once(app, 'listening');
   t.after(() => app.close());
@@ -78,6 +78,35 @@ test('gateway error bodies and reflected keys are not forwarded', async t => {
   }
 });
 
+test('a /v1 gateway prefix is normalized and health reports the proxy deadline', async t => {
+  let target;
+  const get = await start(t, url => {
+    target = url.href;
+    return Response.json({ data: { total_tokens: 13 } });
+  }, { baseUrl: DEFAULT_GATEWAY + '/v1/' });
+  const health = await (await get('/healthz')).json();
+  assert.equal(health.upstreamTimeoutMs, 35000);
+  assert.equal((await get('/v1/usage/summary?window=today')).status, 200);
+  assert.equal(target, DEFAULT_GATEWAY + '/v1/usage/summary?window=today');
+});
+
+test('proxy deadline, upstream 504 and DNS errors have distinct sanitized messages', async t => {
+  const replies = [
+    signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })),
+    () => new Response(secret, { status: 504 }),
+    () => { throw new Error(secret, { cause: { code: 'ENOTFOUND' } }); },
+    () => { throw new Error(secret, { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }); }
+  ];
+  const get = await start(t, (_, { signal }) => replies.shift()(signal), { timeoutMs: 70 });
+  for (const [status, pattern] of [[504, /本地代理/], [504, /上游网关返回/], [502, /DNS/], [504, /连接上游网关超时/]]) {
+    const response = await get('/v1/usage/summary?window=today');
+    assert.equal(response.status, status);
+    const msg = (await response.json()).error.message;
+    assert.match(msg, pattern);
+    assert.ok(!msg.includes(secret));
+  }
+});
+
 test('server mode ignores stale browser credentials and keeps snapshots in memory', async () => {
   const storage = new Map();
   const localStorage = {
@@ -92,6 +121,7 @@ test('server mode ignores stale browser credentials and keeps snapshots in memor
   for (const name of ['config', 'api', 'cache'])
     vm.runInContext(readFileSync(new URL('../panel/js/' + name + '.js', import.meta.url), 'utf8'), context);
   const { config, api, cache } = window.BRU;
+  assert.ok(api.TIMEOUT_MS > UPSTREAM_TIMEOUT_MS);
   const cfg = config.load();
   assert.equal(cfg.gatewayBaseUrl, window.location.origin);
   assert.equal(cfg.apiKey, '');

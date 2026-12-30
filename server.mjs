@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_GATEWAY = 'https://st8tp3ajl0df3n8b8l8qu.apigateway-cn-beijing.volceapi.com';
+// Let the upstream function report its own timeout before the proxy gives up.
+export const UPSTREAM_TIMEOUT_MS = 35_000;
 const period = { window: /^(today|week|month)$/, fresh: /^1$/ };
 const daily = { days: /^(?:[1-9]|[12]\d|3[01])$/, fresh: /^1$/ };
 const hourly = { hours: /^(?:[1-9]|[1-6]\d|7[0-2])$/, fresh: /^1$/ };
@@ -88,7 +90,8 @@ async function readPayload(response, key) {
   return payload;
 }
 
-export function createApp({ apiKey, baseUrl = DEFAULT_GATEWAY, request = fetch, demo = false, publicHost = '' }) {
+export function createApp({ apiKey, baseUrl = DEFAULT_GATEWAY, request = fetch, demo = false, publicHost = '',
+  timeoutMs = UPSTREAM_TIMEOUT_MS }) {
   const key = apiKey?.trim();
   if (!key || !/^[!-~]+$/.test(key)) throw new Error('Set API_KEY to a non-empty key without the Bearer prefix');
   const base = gateway(baseUrl);
@@ -109,7 +112,7 @@ export function createApp({ apiKey, baseUrl = DEFAULT_GATEWAY, request = fetch, 
         return fail(res, 403, 'Forbidden');
       if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Read only');
       const path = req.url.split('?')[0];
-      if (path === '/healthz') return reply(res, 200, { ok: true, demo });
+      if (path === '/healthz') return reply(res, 200, { ok: true, demo, upstreamTimeoutMs: timeoutMs });
       if (files.has(path)) {
         const type = path.endsWith('.css') ? 'text/css' : path.endsWith('.js') ? 'text/javascript' : 'text/html';
         return reply(res, 200, files.get(path), type);
@@ -123,7 +126,7 @@ export function createApp({ apiKey, baseUrl = DEFAULT_GATEWAY, request = fetch, 
       if (active >= 24) return fail(res, 429, '查询繁忙，请稍后重试');
       const target = new URL(base + path);
       target.search = searchParams.toString();
-      const signal = AbortSignal.timeout(searchParams.has('fresh') ? 14500 : 9500);
+      const signal = AbortSignal.timeout(timeoutMs);
       active++;
       try {
         const upstream = await request(target, {
@@ -136,12 +139,18 @@ export function createApp({ apiKey, baseUrl = DEFAULT_GATEWAY, request = fetch, 
           if (retry && /^\d{1,4}$/.test(retry)) res.setHeader('Retry-After', retry);
           const code = upstream.status >= 400 ? upstream.status : 502;
           const errors = { 401: '网关拒绝了服务端 API_KEY，请更新后重启', 403: '网关限制访问',
-            404: '网关未提供该接口', 429: '网关限流，请稍后重试' };
+            404: '网关未提供该接口', 429: '网关限流，请稍后重试',
+            504: '上游网关返回 504，用量服务未及时响应，请稍后刷新' };
           return fail(res, code, errors[code] || '网关请求失败 (' + code + ')');
         }
         reply(res, 200, await readPayload(upstream, key));
-      } catch {
-        if (signal.aborted) return fail(res, 504, '网关响应超时');
+      } catch (err) {
+        if (signal.aborted) return fail(res, 504, '本地代理等待上游响应超过 ' + timeoutMs / 1000 + ' 秒（504）');
+        const code = err.cause?.code;
+        if (code === 'ENOTFOUND' || code === 'EAI_AGAIN')
+          return fail(res, 502, '服务端无法解析上游网关域名，请检查 DNS');
+        if (code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ETIMEDOUT')
+          return fail(res, 504, '服务端连接上游网关超时（504），请检查网络或代理');
         fail(res, 502, '网关连接失败或响应异常，请检查网关地址和网络');
       } finally { active--; }
     } catch {

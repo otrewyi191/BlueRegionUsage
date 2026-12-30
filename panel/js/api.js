@@ -8,8 +8,9 @@
 (function () {
   'use strict';
 
-  var TIMEOUT_MS = 10000;
-  var FRESH_TIMEOUT_MS = 15000;
+  // Allow the same-origin proxy time to return an explicit error after 35s.
+  var TIMEOUT_MS = window.BRU_SERVER ? 40000 : 10000;
+  var FRESH_TIMEOUT_MS = window.BRU_SERVER ? 40000 : 15000;
   var PROBE_TIMEOUT_MS = 5000;
   var PROBE_CACHE_MS = 5000;
   var RETRY_DELAY_MS = 400;
@@ -189,6 +190,10 @@
           if (isNormalized(err2)) { reject(err2); return; }
           var nerr2 = normalizeError(err2, undefined, timeoutMs);
           if (nerr2.code !== 'network') { reject(nerr2); return; }
+          if (window.BRU_SERVER) {
+            reject({ status: null, code: 'network', message: '无法连接本地看板服务，请检查启动窗口或容器是否仍在运行' });
+            return;
+          }
           probeCached(base).then(function (reachable) {
             reject(reachable
               ? { status: null, code: 'network', message: REJECTED_MESSAGE }

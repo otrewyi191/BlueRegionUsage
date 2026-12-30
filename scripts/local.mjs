@@ -27,10 +27,13 @@ await once(app, 'listening');
 const root = 'http://127.0.0.1:' + app.address().port;
 console.log('Dashboard: ' + root + '/   (Ctrl+C to stop)');
 for (const period of ['today', 'week', 'month']) {
+  const started = Date.now();
   const res = await fetch(root + '/v1/usage/summary?window=' + period);
   const payload = await res.json();
+  console.log(period + ' HTTP ' + res.status + ' in ' + (Date.now() - started) + ' ms');
   if (!res.ok || payload.mock || !Number.isFinite(payload.data?.total_tokens)) {
-    console.error('Unable to verify live usage. HTTP ' + res.status + '. Check your key and gateway.');
+    console.error(!res.ok ? payload.error?.message : 'No live usage data.');
+    console.log('Dashboard still running. Keep this window open and retry in the browser.');
     break;
   }
   const { total_tokens, request_count, req_tokens, rsp_tokens, cached_tokens } = payload.data;
