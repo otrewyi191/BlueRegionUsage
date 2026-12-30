@@ -1383,6 +1383,73 @@
   /** Credit 补充批次：逐日/逐时 Credit 与本月 by-model（月进度条）——慢接口，晚到不阻塞首屏 */
   var LATE_WAVE = { dailyCredit: 1, hourlyCredit: 1, byModelMonth: 1 };
 
+  // 汇总需要同时查询当前与上一周期。上游失败时只合计同窗口的完整明细，不推测环比。
+  function recoverSummary(out, period) {
+    var failure = out.summary && out.summary.reason;
+    if (!failure || [502, 503, 504].indexOf(failure.status) < 0) return;
+    var fields = ['req_tokens', 'rsp_tokens', 'cached_tokens', 'request_count'];
+    ['byModel', 'byProvider'].some(function (name) {
+      var src = out[name] && out[name].value;
+      if (!src || src.window !== period || !src.as_of || src.warning || src.proxy_cache ||
+          !Array.isArray(src.data) || !src.data.length) return false;
+      var d = { req_tokens: 0, rsp_tokens: 0, cached_tokens: 0, request_count: 0 };
+      if (!src.data.every(function (row) {
+        return row && fields.every(function (field) {
+          if (!Number.isSafeInteger(row[field]) || row[field] < 0) return false;
+          d[field] += row[field];
+          return Number.isSafeInteger(d[field]);
+        });
+      })) return false;
+      d.total_tokens = d.req_tokens + d.rsp_tokens;
+      if (d.cached_tokens > d.req_tokens || !Number.isSafeInteger(d.total_tokens)) return false;
+      d.cache_hit_rate = d.req_tokens ? d.cached_tokens / d.req_tokens : null;
+      out.summary = { status: 'fulfilled', value: {
+        data: d, as_of: src.as_of, window: period, compare: null,
+        fallbackNote: '汇总接口返回 ' + failure.status + '，已按同周期' +
+          (name === 'byModel' ? '模型' : '供应商') + '明细合计，暂无环比'
+      } };
+      return true;
+    });
+  }
+
+  // 两个趋势端点都可能繁忙。先用同周期逐日明细，或复用 Credit 分组中真实的 Token 合计。
+  // 这些分组没有请求数，不能将缺失字段画为 0。
+  function recoverSeries(kind, failure, models, credit, days) {
+    if (!failure || [502, 503, 504].indexOf(failure.status) < 0) return null;
+    var daily = kind === 'daily';
+    var prefix = (daily ? '每日趋势' : '分时') + '接口返回 ' + failure.status + '，';
+    var valid = function (v) { return Number.isSafeInteger(v) && v >= 0; };
+    if (daily && models && !models.warning && Array.isArray(models.data) && models.data.length &&
+        models.data.every(function (m) { return m && Array.isArray(m.daily) && m.daily.length >= days; })) {
+      var rows = models.data[0].daily.slice(-days).map(function (day) {
+        return { date: day.date, req_tokens: 0, cached_tokens: 0, rsp_tokens: 0, request_count: null };
+      });
+      var ok = models.data.every(function (m) {
+        return m.daily.slice(-days).every(function (day, i) {
+          return day && /^\d{4}-\d{2}-\d{2}$/.test(day.date) && day.date === rows[i].date &&
+            (!i || rows[i - 1].date < day.date) && ['req_tokens', 'cached_tokens', 'rsp_tokens'].every(function (k) {
+              if (!valid(day[k])) return false;
+              rows[i][k] += day[k];
+              return valid(rows[i][k]);
+            });
+        });
+      });
+      if (ok) return { data: rows, fallbackNote: prefix + '按模型逐日合计，暂无请求数' };
+    }
+    if (!credit || credit.warning || !Array.isArray(credit.data) || !credit.data.length) return null;
+    var key = daily ? 'date' : 'ts';
+    var totals = credit.data.map(function (d) {
+      if (!d || !(daily ? /^\d{4}-\d{2}-\d{2}$/.test(d.date) : valid(d.ts)) || !Array.isArray(d.groups)) return null;
+      var sum = 0;
+      if (!d.groups.every(function (g) { return g && valid(g.tokens) && valid(sum += g.tokens); })) return null;
+      var row = { grouped_tokens: d.groups.length ? sum : null, request_count: null };
+      row[key] = d[key];
+      return row;
+    });
+    if (totals.includes(null) || !totals.some(function (d) { return d.grouped_tokens !== null; })) return null;
+    return { data: totals, fallbackNote: prefix + '仅显示 Credit 分组中可核实的 Token 合计，暂无请求数和输入输出拆分' };
+  }
+
   /**
    * 统一取数：summary(window) 供 KPI+环比；by-*(window)；performance；daily 供趋势；今日加 hourly 分时；非本月额外取 byModel(month) 供月进度条。
    * opts.onFirst(首批结果)：summary/byModel/byProvider 落定即回调，KPI/今日 Credit 不等趋势/分时；
@@ -1390,6 +1457,7 @@
    */
   function fetchAll(cfg, isCancelled, onCore, opts) {
     var p = periodParams(state.period);
+    var server = typeof window !== 'undefined' && window.BRU_SERVER;
     var trendDays = p.days || cfg.trendDays || 14;
     // 手动刷新（opts.fresh）带 fresh=1 穿透服务端 TTL 缓存；普通打开/切周期不带，仍走缓存
     var reqOpts = (opts && opts.fresh) ? { fresh: true } : undefined;
@@ -1413,8 +1481,23 @@
     var first = names.filter(function (n) { return FIRST_WAVE[n]; });
     var core = names.filter(function (n) { return !FIRST_WAVE[n] && !LATE_WAVE[n]; });
     var late = names.filter(function (n) { return LATE_WAVE[n]; });
+    if (server) core = core.filter(function (n) { return n !== 'perf'; }).concat('perf');
 
     function run(subset) {
+      if (server) {
+        var out = {}, cursor = 0;
+        function next() {
+          if (cursor >= subset.length || (isCancelled && isCancelled())) return Promise.resolve();
+          var name = subset[cursor++];
+          return allSettled([jobs[name]()]).then(function (r) {
+            out[name] = r[0];
+            if (opts && opts.onItem && r[0].status === 'fulfilled' && !(isCancelled && isCancelled()))
+              opts.onItem(name, r[0]);
+            return next();
+          });
+        }
+        return Promise.all([next(), next()]).then(function () { return out; });
+      }
       return allSettled(subset.map(function (n) { return jobs[n](); })).then(function (r) {
         var out = {};
         subset.forEach(function (n, i) { out[n] = r[i]; });
@@ -1426,6 +1509,7 @@
     function runWithRetry(subset, gatewayKnown) {
       return run(subset).then(function (out) {
         if (isCancelled && isCancelled()) return out;
+        if (server && out.summary) recoverSummary(out, p.window);
         // 离线（全部 network/timeout、网关没响应）时不做二次等待；只要网关有响应
         // （至少一个成功，或失败带了 HTTP 状态码）就值得对瞬时失败重试一次
         var responded = gatewayKnown || subset.some(function (n) {
@@ -1437,13 +1521,24 @@
         var retryDelay = retryNames.reduce(function (mx, n) {
           var ms = out[n] && out[n].reason && out[n].reason.retryAfterMs;
           return (typeof ms === 'number' && isFinite(ms)) ? Math.max(mx, ms) : mx;
-        }, 1000);
+        }, server ? 3000 + Math.floor(Math.random() * 1000) : 1000);
         retryDelay = Math.min(5000, Math.max(500, retryDelay));
         console.info('[BRU] 瞬时失败，' + retryDelay + 'ms 后重试：', retryNames);
         return delay(retryDelay).then(function () {
           if (isCancelled && isCancelled()) return out;
+          // 今日长趋势失败时，将唯一一次重试留给较短的范围。周/月仍保持原范围。
+          if (server && p.window === 'today' && trendDays > 7 && retryNames.indexOf('daily') >= 0 &&
+              [502, 503].indexOf(out.daily.reason.status) >= 0) {
+            var status = out.daily.reason.status;
+            jobs.daily = function () {
+              return API.daily(cfg, 7, reqOpts).then(function (v) {
+                return Object.assign({}, v, { fallbackNote: trendDays + ' 天趋势返回 ' + status + '，仅显示近 7 天' });
+              });
+            };
+          }
           return run(retryNames).then(function (again) {
             retryNames.forEach(function (n) { out[n] = again[n]; });
+            if (server && out.summary) recoverSummary(out, p.window);
             return out;
           });
         });
@@ -1509,7 +1604,7 @@
     // 每次点击都会用 force 再起一批并行请求
     hideHeaderNotice();
     var seq = ++state.loadSeq;
-    var isCancelled = function () { return seq !== state.loadSeq; };
+    var isCancelled = function () { return seq !== state.loadSeq || aborted; };
     var wasInFlightDifferentPeriod = state.inFlight && state.inFlightPeriod !== state.period;
     state.inFlight = true;
     state.inFlightPeriod = state.period;
@@ -1573,6 +1668,69 @@
     var pendingFirstStale = null;   // 首批检测到的滞后: 推迟到核心批次渲染之后再重拉
     var staleRefreshFired = false;  // 本轮是否已发起过 refreshStalePeriodsOnce (只允许一次)
 
+    var notices = {};
+    if (window.BRU_SERVER) {
+      hide($('snapshot-notice'));
+      ['summary', 'byModel', 'byProvider', 'daily', 'hourly', 'dailyCredit', 'hourlyCredit'].forEach(function (key) {
+        var previous = CACHE.readUsage(requestCfg.gatewayBaseUrl, period, key);
+        if (previous) showSource(key, previous.data);
+      });
+    }
+    function showSource(name, value) {
+      if (!window.BRU_SERVER) return;
+      var el = $('snapshot-notice');
+      if (!el) return;
+      var labels = { summary: '汇总', byModel: '模型', byProvider: '供应商', daily: '每日趋势',
+        hourly: '分时', perf: '性能', dailyCredit: '每日 Credit', hourlyCredit: '分时 Credit', byModelMonth: '本月 Credit' };
+      var cache = value.proxy_cache;
+      var notes = [];
+      if (value.fallbackNote) notes.push(value.fallbackNote);
+      if (cache) notes.push(labels[name] + '查询失败（' + cache.failed_status +
+        '），显示 ' + F.timeOfDay(cache.saved_at / 1000) + ' 的缓存');
+      else if (value.warning === 'data_stale') notes.push(labels[name] + '使用上游缓存' +
+        (value.as_of ? '（' + F.timeOfDay(value.as_of) + '）' : ''));
+      if (notes.length) notices[name] = notes.join('。');
+      else delete notices[name];
+      el.textContent = Object.keys(notices).map(function (key) { return notices[key]; }).join('。');
+      if (el.textContent) show(el); else hide(el);
+    }
+
+    function paintSummary(v) {
+      var d = v.data;
+      renderKpis({
+        requestCount: d.request_count,
+        totalTokens: (d.req_tokens || 0) + (d.rsp_tokens || 0),
+        uncachedTokens: Math.max((d.req_tokens || 0) - (d.cached_tokens || 0), 0),
+        cachedTokens: d.cached_tokens || 0,
+        rspTokens: d.rsp_tokens,
+        cacheHitRate: d.cache_hit_rate,
+        cacheRateText: F.hitRate(d.cache_hit_rate),
+        ttftMs: pre.summary ? undefined : null,
+        compare: v.compare || null,
+        compareLabel: COMPARE_LABELS[(v.compare || {}).window] || '环比'
+      });
+      setKpiState('ready');
+      $('last-updated').textContent = '更新于 ' + F.timeOfDay(v.as_of);
+    }
+
+    // 先画已返回的卡片。已有数据的卡片仍交给整批回调检查是否倒退。
+    function applyItem(name, item) {
+      if (aborted || isCancelled() || state.period !== period || !state.cfg ||
+          state.cfg.gatewayBaseUrl !== requestCfg.gatewayBaseUrl || state.cfg.apiKey !== requestCfg.apiKey) return;
+      var v = item.value;
+      showSource(name, v);
+      if (name === 'summary' && !pre.summary) paintSummary(v);
+      if (name === 'byModel' && !pre.model) {
+        state.cache.model = state.tableRows = v.data || [];
+        renderModelChart(state.tableRows);
+        renderTable(state.tableRows);
+        renderCreditKpi(state.tableRows);
+      }
+      if (name === 'byProvider' && !pre.provider) renderProviderChart(v.data || []);
+      if (name === 'daily') handleTrend(item);
+      if (name === 'hourly') handleHourly(item);
+    }
+
     /** 首批（summary/byModel/byProvider）落定即渲染 KPI / 今日 Credit / 明细表，不被后续每日/分时慢接口阻塞 */
     function applyFirst(first) {
       if (seq !== state.loadSeq) return;
@@ -1621,22 +1779,9 @@
           }
           CACHE.saveUsage(state.cfg.gatewayBaseUrl, state.period, 'summary', v);
         }
-        var d = v.data;
-        effectiveSummaryData = d;
-        renderKpis({
-          requestCount: d.request_count,
-          totalTokens: (d.req_tokens || 0) + (d.rsp_tokens || 0),
-          uncachedTokens: Math.max((d.req_tokens || 0) - (d.cached_tokens || 0), 0),
-          cachedTokens: d.cached_tokens || 0,
-          rspTokens: d.rsp_tokens,
-          cacheHitRate: d.cache_hit_rate,
-          cacheRateText: F.hitRate(d.cache_hit_rate),
-          ttftMs: pre.summary ? undefined : null,
-          compare: v.compare || null,
-          compareLabel: COMPARE_LABELS[(v.compare || {}).window] || '环比'
-        });
-        setKpiState('ready');
-        $('last-updated').textContent = '更新于 ' + F.timeOfDay(v.as_of);
+        effectiveSummaryData = v.data;
+        paintSummary(v);
+        showSource('summary', first.summary.value);
       } else {
         anyFail = true;
         restrictedFail = restrictedFail || (first.summary.reason && first.summary.reason.code === 'restricted');
@@ -1731,8 +1876,8 @@
             var detail = fails.map(function (f) {
               return f.label + '：' + ((f.reason && f.reason.message) || '未知错误');
             }).join('\n');
-            $('header-notice').title = detail + '\n\n（已自动重试 1 次；详情见控制台 [BRU] 日志）';
-            console.warn('[BRU] 部分接口加载失败（已自动重试 1 次）：', fails);
+            $('header-notice').title = detail;
+            console.warn('[BRU] 部分接口加载失败：', fails);
           }
         }
       } else {
@@ -1789,11 +1934,21 @@
         if (state.cache.kpi && state.cache.kpiPeriod === period) state.cache.kpi.ttftMs = null;
       }
 
-      handleTrend(core.daily);
-      if (isToday) handleHourly(core.hourly);
+      function finishSeries(name, handler) {
+        var item = core[name];
+        if (window.BRU_SERVER && item.status === 'fulfilled') return;
+        if (handler(item) === 'cache' && window.BRU_SERVER) {
+          var snap = CACHE.readUsage(requestCfg.gatewayBaseUrl, period, name);
+          if (snap) showSource(name, Object.assign({}, snap.data, {
+            proxy_cache: { saved_at: snap.at, failed_status: item.reason.status || '网络异常' }
+          }));
+        }
+      }
+      finishSeries('daily', handleTrend);
+      if (isToday) finishSeries('hourly', handleHourly);
 
       // 首批检测到的滞后在核心批次渲染之后统一重拉一次 (本轮只允许一次, 避免与末尾检测重复回源)
-      if (pendingFirstStale) {
+      if (pendingFirstStale && !Object.keys(notices).length) {
         var ps = pendingFirstStale;
         pendingFirstStale = null;
         staleRefreshFired = true;
@@ -1806,7 +1961,7 @@
       }
     }
 
-    return fetchAll(state.cfg, isCancelled, applyCore, { fresh: useFresh, onFirst: applyFirst }).then(function (res) {
+    return fetchAll(state.cfg, isCancelled, applyCore, { fresh: useFresh, onFirst: applyFirst, onItem: applyItem }).then(function (res) {
       if (seq !== state.loadSeq) return;
       state.inFlight = false;
       state.inFlightPeriod = null;
@@ -1828,6 +1983,20 @@
       })) {
         backToOnboarding('API Key 无效或已过期，请重新输入');
         return;
+      }
+
+      if (window.BRU_SERVER) {
+        var modelDetail = period === 'today' ? res.byModelMonth : res.byModel;
+        var days = periodParams(period).days || requestCfg.trendDays || 14;
+        ['daily', 'hourly'].forEach(function (kind) {
+          if (!res[kind] || res[kind].status !== 'rejected' ||
+              CACHE.readUsage(requestCfg.gatewayBaseUrl, period, kind)) return;
+          var details = modelDetail && modelDetail.value;
+          if (details && details.window !== (isToday ? 'month' : period)) details = null;
+          var credit = res[kind + 'Credit'];
+          var recovered = recoverSeries(kind, res[kind].reason, details, credit && credit.value, days);
+          if (recovered) applyItem(kind, { status: 'fulfilled', value: recovered });
+        });
       }
 
       var lateNow = new Date();
@@ -1924,7 +2093,7 @@
 
       // 本月 by-model 滞后检测 & 今日 by-model/summary 跨接口滞后检测（核心批次无失败时才做，避免与失败提示打架）
       // 本轮已由首批检测发起过一次重拉时不再重复回源
-      if (!coreAnyFail && !staleRefreshFired) {
+      if (!coreAnyFail && !staleRefreshFired && !Object.keys(notices).length) {
         var staleMonth = isMonthBehindCurrent(state.cache.byModelMonth, state.cache.model, period, state.cfg.gatewayBaseUrl, lateNow);
         var staleTodayByModel = period === 'today' && !useFresh && !coreTriggeredFreshByModel &&
           isTodayByModelBehindOthers(state.cache.model, effectiveSummaryData, state.cache.byModelMonth,
@@ -2108,6 +2277,7 @@
         renderHourlyChart(state.cache.hourly);
         return 'cache';
       } else {
+        state.cache.hourly = null;
         setCardState($('card-hourly'), 'error', hourlyResult && hourlyResult.reason && hourlyResult.reason.message, retryNow);
         return false;
       }

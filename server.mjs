@@ -90,14 +90,99 @@ async function readPayload(response, key) {
   return payload;
 }
 
+// Results are private to one process, key and Beijing calendar day. No disk cache.
+function usageReader(request, key, timeoutMs, now) {
+  const pending = new Map();
+  const cache = new Map();
+  let bytes = 0;
+  let generation = 0;
+  const beijingDay = at => Math.floor((at + 8 * 3600000) / 86400000);
+  function remove(id) {
+    const previous = cache.get(id);
+    if (previous) bytes -= previous.size;
+    cache.delete(id);
+  }
+  function save(id, data, at) {
+    const size = Buffer.byteLength(JSON.stringify(data));
+    remove(id);
+    cache.set(id, { data, at, size });
+    bytes += size;
+    while (cache.size > 64 || bytes > 16 * 1024 * 1024) remove(cache.keys().next().value);
+  }
+  async function read(target) {
+    const signal = AbortSignal.timeout(timeoutMs);
+    try {
+      const upstream = await request(target, {
+        method: 'GET', redirect: 'error', signal,
+        headers: { Authorization: 'Bearer ' + key, Accept: 'application/json' }
+      });
+      if (upstream.ok) return { status: 200, data: await readPayload(upstream, key) };
+      const retry = upstream.headers.get('retry-after');
+      const status = upstream.status >= 400 ? upstream.status : 502;
+      const errors = { 401: '网关拒绝了服务端 API_KEY，请更新后重启', 403: '网关限制访问',
+        404: '网关未提供该接口', 429: '网关限流，请稍后重试',
+        502: '上游网关返回 502，用量查询暂时失败',
+        503: '上游网关返回 503，用量服务暂时不可用',
+        504: '上游网关返回 504，用量服务未及时响应，请稍后刷新' };
+      await upstream.body?.cancel();
+      return { status, retry, error: errors[status] || '网关请求失败 (' + status + ')' };
+    } catch (err) {
+      if (signal.aborted) return { status: 504, error: '本地代理等待上游响应超过 ' + timeoutMs / 1000 + ' 秒（504）' };
+      const code = err.cause?.code;
+      if (code === 'ENOTFOUND' || code === 'EAI_AGAIN')
+        return { status: 502, error: '服务端无法解析上游网关域名，请检查 DNS' };
+      if (code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ETIMEDOUT')
+        return { status: 504, error: '服务端连接上游网关超时（504），请检查网络或代理' };
+      return { status: 502, error: '网关连接失败或响应异常，请检查网关地址和网络' };
+    }
+  }
+
+  return async target => {
+    // fresh=1 bypasses the hot cache; an in-flight fresh lookup can satisfy a normal reader.
+    const params = new URLSearchParams(target.search);
+    const fresh = params.has('fresh');
+    params.delete('fresh');
+    params.sort();
+    const at = now();
+    const day = beijingDay(at);
+    const started = generation;
+    const id = day + ':' + target.pathname + '?' + params;
+    const flight = id + (fresh ? '&fresh=1' : '');
+    if (pending.has(flight)) return pending.get(flight);
+    if (!fresh && pending.has(id + '&fresh=1')) return pending.get(id + '&fresh=1');
+    const cached = cache.get(id);
+    if (!fresh && cached && at - cached.at < 90000)
+      return { status: 200, data: { ...cached.data, proxy_saved_at: cached.at } };
+    if (pending.size >= 24) return { status: 429, error: '查询繁忙，请稍后重试' };
+    const task = read(target).then(result => {
+      const current = cache.get(id);
+      if (result.status === 401 || result.status === 403) {
+        generation++;
+        cache.clear();
+        bytes = 0;
+      } else if (started !== generation || beijingDay(now()) !== day) {
+        return result;
+      } else if (result.status === 200 && result.data.warning !== 'data_stale') {
+        if (!current || !(current.data.as_of > result.data.as_of)) save(id, result.data, now());
+      } else if (current && [502, 503, 504].includes(result.status) && now() - current.at < 1800000) {
+        return { status: 200, data: { ...current.data, warning: 'data_stale',
+          proxy_cache: { saved_at: current.at, failed_status: result.status } } };
+      }
+      return result;
+    }).finally(() => pending.delete(flight));
+    pending.set(flight, task);
+    return task;
+  };
+}
+
 export function createApp({ apiKey, baseUrl = DEFAULT_GATEWAY, request = fetch, demo = false, publicHost = '',
-  timeoutMs = UPSTREAM_TIMEOUT_MS }) {
+  timeoutMs = UPSTREAM_TIMEOUT_MS, now = Date.now }) {
   const key = apiKey?.trim();
   if (!key || !/^[!-~]+$/.test(key)) throw new Error('Set API_KEY to a non-empty key without the Bearer prefix');
   const base = gateway(baseUrl);
   const { files, csp } = loadPanel(demo);
   const allowed = new Set(['localhost', '127.0.0.1', '[::1]', publicHost.toLowerCase()].filter(Boolean));
-  let active = 0;
+  const query = usageReader(request, key, timeoutMs, now);
   return createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -112,7 +197,7 @@ export function createApp({ apiKey, baseUrl = DEFAULT_GATEWAY, request = fetch, 
         return fail(res, 403, 'Forbidden');
       if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Read only');
       const path = req.url.split('?')[0];
-      if (path === '/healthz') return reply(res, 200, { ok: true, demo, upstreamTimeoutMs: timeoutMs });
+      if (path === '/healthz') return reply(res, 200, { ok: true, demo, upstreamTimeoutMs: timeoutMs, cacheSeconds: 90 });
       if (files.has(path)) {
         const type = path.endsWith('.css') ? 'text/css' : path.endsWith('.js') ? 'text/javascript' : 'text/html';
         return reply(res, 200, files.get(path), type);
@@ -123,36 +208,12 @@ export function createApp({ apiKey, baseUrl = DEFAULT_GATEWAY, request = fetch, 
         return fail(res, 403, 'Forbidden');
       const { searchParams } = new URL(req.url, 'http://localhost');
       if (!validQuery(path, searchParams)) return fail(res, 400, 'Invalid parameters');
-      if (active >= 24) return fail(res, 429, '查询繁忙，请稍后重试');
       const target = new URL(base + path);
       target.search = searchParams.toString();
-      const signal = AbortSignal.timeout(timeoutMs);
-      active++;
-      try {
-        const upstream = await request(target, {
-          method: 'GET', redirect: 'error', signal,
-          headers: { Authorization: 'Bearer ' + key, Accept: 'application/json' }
-        });
-        if (!upstream.ok) {
-          await upstream.body?.cancel();
-          const retry = upstream.headers.get('retry-after');
-          if (retry && /^\d{1,4}$/.test(retry)) res.setHeader('Retry-After', retry);
-          const code = upstream.status >= 400 ? upstream.status : 502;
-          const errors = { 401: '网关拒绝了服务端 API_KEY，请更新后重启', 403: '网关限制访问',
-            404: '网关未提供该接口', 429: '网关限流，请稍后重试',
-            504: '上游网关返回 504，用量服务未及时响应，请稍后刷新' };
-          return fail(res, code, errors[code] || '网关请求失败 (' + code + ')');
-        }
-        reply(res, 200, await readPayload(upstream, key));
-      } catch (err) {
-        if (signal.aborted) return fail(res, 504, '本地代理等待上游响应超过 ' + timeoutMs / 1000 + ' 秒（504）');
-        const code = err.cause?.code;
-        if (code === 'ENOTFOUND' || code === 'EAI_AGAIN')
-          return fail(res, 502, '服务端无法解析上游网关域名，请检查 DNS');
-        if (code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ETIMEDOUT')
-          return fail(res, 504, '服务端连接上游网关超时（504），请检查网络或代理');
-        fail(res, 502, '网关连接失败或响应异常，请检查网关地址和网络');
-      } finally { active--; }
+      const result = await query(target);
+      if (result.retry && /^\d{1,4}$/.test(result.retry)) res.setHeader('Retry-After', result.retry);
+      if (result.error) return fail(res, result.status, result.error);
+      reply(res, 200, result.data);
     } catch {
       if (!res.headersSent) fail(res, 500, '服务异常');
       else res.destroy();

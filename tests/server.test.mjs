@@ -136,3 +136,132 @@ test('server mode ignores stale browser credentials and keeps snapshots in memor
   assert.equal(calls[0].url, window.location.origin + '/v1/models');
   assert.equal(calls[0].opts.headers.Authorization, undefined);
 });
+
+test('simultaneous requests share a lookup, different windows and refresh are isolated', async t => {
+  let calls = 0;
+  let time = Date.parse('2026-04-02T04:00:00Z');
+  const get = await start(t, async () => {
+    const n = ++calls;
+    await new Promise(resolve => setTimeout(resolve, 25));
+    return Response.json({ data: { n } });
+  }, { now: () => time });
+  const path = '/v1/usage/summary?window=today';
+  const read = async p => (await (await get(p)).json()).data.n;
+  assert.deepEqual(await Promise.all([read(path), read(path), read(path)]), [1, 1, 1]);
+  assert.equal(await read(path), 1);
+  assert.equal(await read('/v1/usage/summary?window=month'), 2);
+  assert.equal(await read(path + '&fresh=1'), 3);
+  assert.equal(await read(path), 3);
+  time += 90001;
+  assert.equal(await read(path), 4);
+});
+
+test('5xx fallback has the original timestamp, never crosses a day or hides auth failure', async t => {
+  let time = Date.parse('2026-04-02T04:00:00Z');
+  let status;
+  const get = await start(t, () => status === 200
+    ? Response.json({ data: [{ n: 17 }] }) : new Response(secret, { status }), { now: () => time });
+  const path = '/v1/usage/daily?days=14';
+  const fill = async () => {
+    status = 200;
+    assert.equal((await get(path + '&fresh=1')).status, 200);
+    return time;
+  };
+  const at = await fill();
+  for (status of [502, 503, 504]) {
+    time += 95000;
+    const body = await (await get(path)).json();
+    assert.deepEqual(body.proxy_cache, { saved_at: at, failed_status: status });
+    assert.equal(body.warning, 'data_stale');
+    assert.equal(body.data[0].n, 17);
+    assert.equal((await get('/v1/usage/daily?days=7')).status, status);
+  }
+  time = at + 1800000;
+  assert.equal((await get(path)).status, 504);
+  for (const auth of [401, 403]) {
+    await fill();
+    status = auth;
+    assert.equal((await get(path + '&fresh=1')).status, auth);
+    status = 502;
+    assert.equal((await get(path)).status, 502);
+  }
+  time = Date.parse('2026-04-02T15:59:59Z');
+  await fill();
+  time += 2000;
+  status = 503;
+  assert.equal((await get(path)).status, 503);
+});
+
+test('panel limits parallel usage queries and labels shorter trends and derived totals', async () => {
+  const src = readFileSync(new URL('../panel/js/app.js', import.meta.url), 'utf8');
+  const row = { req_tokens: 100, rsp_tokens: 20, cached_tokens: 80, request_count: 5 };
+  const days = [];
+  let active = 0, peak = 0, summaryCalls = 0;
+  function query(value, status) {
+    peak = Math.max(peak, ++active);
+    return new Promise((resolve, reject) => setTimeout(() => {
+      active--;
+      if (status) reject({ status });
+      else resolve(value);
+    }, 5));
+  }
+  const ok = () => query({ data: [] });
+  const ctx = vm.createContext({
+    window: { BRU_SERVER: true }, state: { period: 'today' },
+    setTimeout: fn => setTimeout(fn, 1), allSettled: jobs => Promise.allSettled(jobs),
+    periodParams: () => ({ window: 'today', hours: 17 }),
+    API: {
+      summary: () => { summaryCalls++; return query(null, 502); },
+      byModel: (_, window) => query({ window, as_of: 4500, data: [row, row] }),
+      daily: (_, n) => { days.push(n); return query({ data: [] }, n === 14 ? 503 : 0); },
+      byProvider: ok, hourly: ok, performance: ok, dailyCredit: ok, hourlyCredit: ok
+    }
+  });
+  vm.runInContext(src.slice(src.indexOf('function isTransientFailure('), src.indexOf('function extractTtft(')), ctx);
+  const events = [];
+  const result = await ctx.fetchAll({}, () => false, () => events.push('core'), {
+    onItem: name => events.push(name)
+  });
+  assert.equal(peak, 2);
+  assert.equal(summaryCalls, 1);
+  assert.equal(result.summary.value.data.total_tokens, 240);
+  assert.equal(result.summary.value.data.request_count, 10);
+  assert.equal(result.summary.value.data.cache_hit_rate, 0.8);
+  assert.equal(result.summary.value.compare, null);
+  assert.match(result.summary.value.fallbackNote, /502/);
+  assert.deepEqual(days, [14, 7]);
+  assert.match(result.daily.value.fallbackNote, /503.*7 天/);
+  assert.ok(events.indexOf('hourly') >= 0 && events.indexOf('hourly') < events.indexOf('core'));
+  for (const [status, window, data] of [[401, 'today', [row]], [503, 'month', [row]], [502, 'today', [{}]]]) {
+    const out = { summary: { reason: { status } }, byModel: { value: { window, data, as_of: 4500 } } };
+    ctx.recoverSummary(out, 'today');
+    assert.equal(out.summary.reason.status, status);
+  }
+});
+
+test('derived charts show only reported metrics and leave absent buckets blank', () => {
+  const src = readFileSync(new URL('../panel/js/app.js', import.meta.url), 'utf8');
+  const ctx = vm.createContext({ window: { addEventListener() {} }, document: { documentElement: { getAttribute: () => 'light' } } });
+  vm.runInContext(src.slice(src.indexOf('function recoverSeries('), src.indexOf('function fetchAll(')), ctx);
+  vm.runInContext(readFileSync(new URL('../panel/js/charts.js', import.meta.url), 'utf8'), ctx);
+  const charts = ctx.window.BRU.charts;
+  const fmt = { abbrev: String, shortDate: String, hourLabel: String, fullNumber: String };
+  const day = { date: '2026-01-01', req_tokens: 120, rsp_tokens: 3, cached_tokens: 40 };
+  const models = { data: [{ daily: [day] }, { daily: [day] }] };
+  const error = { status: 503 };
+  assert.equal(ctx.recoverSeries('daily', error, models, null, 14), null);
+  const trend = ctx.recoverSeries('daily', error, models, null, 1);
+  assert.equal(trend.data[0].req_tokens, 240);
+  assert.equal(trend.data[0].rsp_tokens, 6);
+  const chart = charts.trendOption(trend.data, fmt);
+  assert.equal(chart.series.length, 3);
+  assert.ok(!chart.legend.data.includes('请求数'));
+  const credit = { data: [{ ts: 0, groups: [] }, { ts: 3600, groups: [{ tokens: 5 }, { tokens: 12 }] }] };
+  const result = ctx.recoverSeries('hourly', error, null, credit);
+  const hourly = charts.hourlyOption(result.data, fmt, { 3600: 1.3 });
+  assert.deepEqual(Array.from(hourly.series[0].data), [null, 17]);
+  assert.deepEqual(Array.from(hourly.legend.data), ['分组 Tokens', 'Credit']);
+  assert.equal(ctx.recoverSeries('hourly', { status: 403 }, null, credit), null);
+  credit.data[1].groups[0].tokens = null;
+  assert.equal(ctx.recoverSeries('hourly', error, null, credit), null);
+});

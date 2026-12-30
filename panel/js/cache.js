@@ -75,7 +75,8 @@
   function saveUsage(gatewayBaseUrl, period, endpoint, data) {
     updateStore(gatewayBaseUrl, function (s) {
       s.usage = s.usage || {};
-      s.usage[period + ':' + endpoint] = { at: Date.now(), data: data };
+      var saved = window.BRU_SERVER && data && (data.proxy_saved_at || (data.proxy_cache && data.proxy_cache.saved_at));
+      s.usage[period + ':' + endpoint] = { at: saved || Date.now(), data: data };
     });
   }
 
@@ -84,7 +85,12 @@
     var s = readStore(gatewayBaseUrl);
     var snap = s && s.usage && s.usage[period + ':' + endpoint];
     if (!snap) return null;
-    if (Date.now() - snap.at > MAX_AGE_DAYS * 86400 * 1000) return null;
+    var now = Date.now();
+    if (window.BRU_SERVER) {
+      // 北京时间跨日或超过 30 分钟，不再回放旧周期数据。
+      if (now - snap.at >= 1800000 ||
+          Math.floor((now + 28800000) / 86400000) !== Math.floor((snap.at + 28800000) / 86400000)) return null;
+    } else if (now - snap.at > MAX_AGE_DAYS * 86400 * 1000) return null;
     return { data: snap.data, at: snap.at };
   }
 

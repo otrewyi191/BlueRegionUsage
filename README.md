@@ -30,7 +30,7 @@ docker run -d --name blue-region-usage --restart unless-stopped --read-only --ca
 
 ## 从源码运行
 
-- Windows 安装 Node.js 24 或更新版本后，双击 `Start.cmd`。按提示输入 Key，输入过程不回显，关窗即停止服务。启动时会打印三个周期的用量，使用临时输入时不会把 Key 写入文件。
+- Windows 安装 Node.js 24 或更新版本后，双击 `Start.cmd`。优先使用环境变量或项目根目录的 `.env`。未配置时按提示输入 Key，输入不回显且不会写入文件。启动时只检查今日汇总，其他周期请在看板切换。关窗即停止服务。
 - 其他平台在已设置 `API_KEY` 的终端运行 `node server.mjs`。也可在项目根目录复制 `.env.example` 为 `.env`，填写后执行 `node --env-file=.env server.mjs`。本地文件以明文保存，注意限制访问。
 - 已安装 Docker Compose 时，在项目根目录执行 `docker compose up -d --build`。它读取当前环境或 `.env`，默认只发布本机端口。执行 `docker compose down` 可停止。
 - 不用真实 Key 体验面板时，安装 Python 3 和 Node.js 后运行 `node scripts/demo.mjs`，打开 [演示地址](http://127.0.0.1:18787/)。演示数据来自上游模拟服务。
@@ -39,13 +39,21 @@ docker run -d --name blue-region-usage --restart unless-stopped --read-only --ca
 
 默认目标为上游插件的 `https://st8tp3ajl0df3n8b8l8qu.apigateway-cn-beijing.volceapi.com`。请求只会发到启动时指定的网关。可选的 `GATEWAY_BASE_URL` 必须是可信的 HTTPS 地址，且支持 BlueRegion 的 `/v1/usage/*` 协议。普通 OpenAI 兼容地址未必支持。请勿向不可信网关发送 Key。
 
-浏览器仅访问本站，由服务端为 9 个只读接口附加鉴权头。服务不记录请求体和密钥，不跟随重定向。看板的用量快照仅保留在当前页面，偏好和限额保存在浏览器。镜像内置 [Apache ECharts 5.5.0](https://github.com/apache/echarts/tree/5.5.0)，相关许可和声明在 `vendor/`。
+浏览器仅访问本站，由服务端为 9 个只读接口附加鉴权头。服务不记录请求体和密钥，不跟随重定向。用量快照保留在服务进程和页面内存中，偏好和限额保存在浏览器。镜像内置 [Apache ECharts 5.5.0](https://github.com/apache/echarts/tree/5.5.0)，相关许可和声明在 `vendor/`。
 
 **看板没有独立登录。能访问它的人可以查看个人用量和模型目录。** 保留回环绑定。如需远程访问，请先在反向代理上配置 HTTPS 和身份验证，并把访问域名（不带协议和端口）传入 `PUBLIC_HOST`，保留原始 Host。域名校验不代替身份验证。容器内监听 8787，Compose 的 `PORT` 只改变宿主机端口。
 
 - `GET /healthz` 仅检查服务是否运行，不向网关发请求。服务端版的 `upstreamTimeoutMs` 为 35000，浏览器等待 40 秒。若看到旧值或缺少该字段，请更新并重启正在运行的进程或容器。
 - 网关地址可带或不带 `/v1`。若收到 504，提示文字会区分连接超时、本地代理等待超时和上游网关返回 504。后者需要等待上游恢复，请避免连续刷新。双击 `Start.cmd` 后，即使用量查询失败也请保持窗口开启，否则浏览器无法继续连接本机服务。
-- `GET /v1/usage/summary?window=today` 用于核实真实访问。401 时检查 Key，403 时检查网关限制，429 时稍后重试，502/504 时检查网络和网关。
+- `GET /v1/usage/summary?window=today` 用于核实真实访问。401 时检查 Key，403 时检查网关限制，429 时稍后重试。
+
+### 上游返回 502、503 或 504 时
+
+看板按批次加载，每批最多同时发起两项用量查询。服务会合并相同的在途请求，普通查询可以复用 90 秒内的成功结果。点击刷新会为支持的接口传递 `fresh=1`。健康检查中的 `cacheSeconds` 应为 90。
+
+上游暂时失败时，服务可返回北京时间当日、同一查询最近 30 分钟内的成功记录。看板标明失败状态和缓存时间，接口返回 `warning: "data_stale"` 和 `proxy_cache`。重启将清空服务缓存。首次查询没有历史数据时，汇总可按同周期模型或供应商明细合计，不显示环比。今日的长趋势查询遇到 502 或 503 会改查近 7 天并标注范围。仍无法获取的图表会提示失败，缺失用量不会计作零。
+
+趋势或分时接口失败时，看板会检查同周期模型的逐日明细和 Credit 接口的 Token 分组。能还原每日输入输出时按模型合计，仅有分组时只画分组 Token 总量。两种情况下都不补造请求数。
 
 ## 自动测试和镜像发布
 

@@ -26,7 +26,9 @@ app.listen(port, '127.0.0.1');
 await once(app, 'listening');
 const root = 'http://127.0.0.1:' + app.address().port;
 console.log('Dashboard: ' + root + '/   (Ctrl+C to stop)');
-for (const period of ['today', 'week', 'month']) {
+// Share the first request with the dashboard. Other periods load only on demand.
+try {
+  const period = 'today';
   const started = Date.now();
   const res = await fetch(root + '/v1/usage/summary?window=' + period);
   const payload = await res.json();
@@ -34,8 +36,10 @@ for (const period of ['today', 'week', 'month']) {
   if (!res.ok || payload.mock || !Number.isFinite(payload.data?.total_tokens)) {
     console.error(!res.ok ? payload.error?.message : 'No live usage data.');
     console.log('Dashboard still running. Keep this window open and retry in the browser.');
-    break;
+  } else {
+    const { total_tokens, request_count, req_tokens, rsp_tokens, cached_tokens } = payload.data;
+    console.log(period, { total_tokens, request_count, req_tokens, rsp_tokens, cached_tokens });
   }
-  const { total_tokens, request_count, req_tokens, rsp_tokens, cached_tokens } = payload.data;
-  console.log(period, { total_tokens, request_count, req_tokens, rsp_tokens, cached_tokens });
+} catch {
+  console.error('Startup check failed. Dashboard still running. Retry in the browser.');
 }

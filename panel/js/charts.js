@@ -173,6 +173,8 @@
     var labels = [], uncached = [], cached = [], rsp = [], cnt = [], credit = [];
     var hasCredit = false;
     var maxCnt = 0;
+    var grouped = items.length > 0 && items.every(function (it) { return it.grouped !== undefined; });
+    var noCount = items.length > 0 && items.every(function (it) { return it.cnt === null; });
     items.forEach(function (it, idx) {
       labels.push(it.label);
       // 圆角只给每个桶最顶上的那一段：输出为 0 时顶部是缓存命中段，避免圆角凭空消失
@@ -234,6 +236,19 @@
         lineStyle: { width: 2 }
       }
     ];
+    if (noCount) {
+      legendData.pop();
+      colors.pop();
+      series.pop();
+      yAxis[1].show = false;
+      rightOffset = 0;
+    }
+    if (grouped) {
+      legendData = ['分组 Tokens'];
+      colors = [COLOR_UNCACHED];
+      series = [{ name: '分组 Tokens', type: 'bar', barMaxWidth: 26,
+        data: items.map(function (it) { return it.grouped; }) }];
+    }
     if (hasCredit) {
       legendData.push('Credit');
       colors.push(COLOR_CREDIT);
@@ -306,11 +321,10 @@
             + it.tipTitle + (it.complete === false ? '（进行中）' : '') + '</div>';
           params.forEach(function (p) {
             var isCredit = p.seriesName === 'Credit' || p.seriesName === '当前日限额';
-            var text = isCredit
-              ? (p.value === null || p.value === undefined ? '--' : fmt.credit(p.value))
-              : fmt.fullNumber(p.value);
+            var text = p.value == null ? '--' : (isCredit ? fmt.credit(p.value) : fmt.fullNumber(p.value));
             html += p.marker + p.seriesName + '：<strong>' + text + '</strong><br/>';
           });
+          if (grouped) return html;
           var totalIn = it.uncached + it.cached;
           html += '<div style="border-top:1px solid ' + t.tooltipDivider + ';margin:5px 0 3px;padding-top:4px;color:' + t.textMuted + '">'
             + '输入合计：' + fmt.fullNumber(totalIn)
@@ -354,7 +368,8 @@
         uncached: Math.max((r.req_tokens || 0) - cached, 0),
         cached: cached,
         rsp: r.rsp_tokens || 0,
-        cnt: r.request_count || 0,
+        grouped: r.grouped_tokens,
+        cnt: r.request_count === null ? null : r.request_count || 0,
         complete: r.complete
       };
     });
@@ -374,7 +389,8 @@
         uncached: Math.max((r.req_tokens || 0) - cached, 0),
         cached: cached,
         rsp: r.rsp_tokens || 0,
-        cnt: r.request_count || 0,
+        grouped: r.grouped_tokens,
+        cnt: r.request_count === null ? null : r.request_count || 0,
         complete: r.complete
       };
     });
