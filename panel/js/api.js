@@ -1,4 +1,5 @@
 /**
+ * 服务端版改动：浏览器只访问同源查询接口，不构造鉴权头。
  * fetch 封装：鉴权头、10s 超时（AbortController）、错误归一化
  * 归一化错误结构：{ status: Number|null, code: string, message: string }
  *   code: 'unauthorized' | 'restricted' | 'rate_limit' | 'http' | 'timeout' | 'network' | 'bad_response'
@@ -88,7 +89,7 @@
     var timer = setTimeout(function () { ctrl.abort(); }, ms);
     return fetch(url, {
       method: 'GET',
-      headers: { 'Authorization': 'Bearer ' + cfg.apiKey },
+      headers: window.BRU_SERVER ? {} : { 'Authorization': 'Bearer ' + cfg.apiKey },
       signal: ctrl.signal
     }).then(function (resp) {
       return resp.text().then(function (text) {
@@ -155,6 +156,7 @@
       // 规范化网关地址: 去尾斜杠, 并容错去掉误填的 /v1 版本后缀
       // (面板请求的 path 自带 /v1 前缀, base 若再带 /v1 会拼出 /v1/v1/... 导致网关 404)
       var base = String(cfg.gatewayBaseUrl || '').replace(/\/+$/, '').replace(/\/v\d+(\.\d+)?$/, '');
+      if (window.BRU_SERVER) base = window.location.origin;
       var url;
       try {
         url = new URL(base + path);

@@ -1,4 +1,5 @@
 /**
+ * 服务端版改动：账号快照仅保存在当前页面内存中，避免换 Key 后混用。
  * 本地缓存层（localStorage）
  * ===============================================================
  * 目的：网关 403（Key 因超量被临时封禁）等异常时，面板仍能展示
@@ -16,10 +17,12 @@
   'use strict';
 
   var STORE_KEY = 'blueregion-usage.snapshot.v1';
+  var pageSnapshot = null;
   var MAX_AGE_DAYS = 30; // 超过 30 天的快照视为陈旧，不再用于降级展示
 
   /** 读取原始存储（校验网关一致），损坏/不匹配返回 null */
   function readStore(gatewayBaseUrl) {
+    if (window.BRU_SERVER) return pageSnapshot && pageSnapshot.gatewayBaseUrl === gatewayBaseUrl ? pageSnapshot : null;
     try {
       var raw = window.localStorage.getItem(STORE_KEY);
       if (!raw) return null;
@@ -39,7 +42,8 @@
         usage: {}
       };
       mutator(store);
-      window.localStorage.setItem(STORE_KEY, JSON.stringify(store));
+      if (window.BRU_SERVER) pageSnapshot = store;
+      else window.localStorage.setItem(STORE_KEY, JSON.stringify(store));
     } catch (e) { /* localStorage 不可用时静默跳过 */ }
   }
 
@@ -89,7 +93,8 @@
     try {
       var store = readStore(gatewayBaseUrl);
       if (!store) return;
-      window.localStorage.removeItem(STORE_KEY);
+      if (window.BRU_SERVER) pageSnapshot = null;
+      else window.localStorage.removeItem(STORE_KEY);
     } catch (e) { /* ignore */ }
   }
 

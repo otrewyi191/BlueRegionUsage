@@ -1,4 +1,62 @@
-# BlueRegion Usage
+# BlueRegion Usage · Docker 版
+
+[Docker Hub](https://hub.docker.com/r/otrewyi191/blue-region-usage) · [自动构建](https://github.com/otrewyi191/BlueRegionUsage/actions/workflows/docker.yml) · [上游项目](https://gitcode.com/solcao/BlueRegionUsage)
+
+这个版本在 [solcao/BlueRegionUsage 的 4546dc23 快照](https://gitcode.com/solcao/BlueRegionUsage/commit/4546dc2307ff04f61d846da17f0ef93968ebc358) 上增加了只读查询服务。容器只需要一个环境变量 `API_KEY`。用量按北京时间的今日、本周、本月统计。Credit 是估算值，最终消耗以网关账单为准。
+
+## 直接运行镜像
+
+在终端里安全设置 `API_KEY`，然后运行下方命令。请使用该 BlueRegion 网关签发的个人 Key，值中不加 `Bearer`。不要把真实 Key 写进命令历史、仓库或 GitHub Actions。
+
+**PowerShell 7**
+
+```powershell
+$env:API_KEY = Read-Host 'BlueRegion API Key' -MaskInput
+```
+
+**Bash**
+
+```bash
+read -rsp 'BlueRegion API Key: ' API_KEY && export API_KEY
+```
+
+**启动容器**
+
+```sh
+docker run -d --name blue-region-usage --restart unless-stopped --read-only --cap-drop ALL -p 127.0.0.1:8787:8787 -e API_KEY otrewyi191/blue-region-usage:latest
+```
+
+打开 [本机看板](http://127.0.0.1:8787/)。容器创建后可清除终端里的环境变量。Docker 管理员仍能查看容器环境。换 Key 或升级镜像时先拉取所需版本，再用新环境重新创建容器。需要固定版本时可使用 `sha-<完整提交 SHA>`。
+
+## 从源码运行
+
+- Windows 安装 Node.js 24 或更新版本后，双击 `Start.cmd`。按提示输入 Key，输入过程不回显，关窗即停止服务。启动时会打印三个周期的用量，使用临时输入时不会把 Key 写入文件。
+- 其他平台在已设置 `API_KEY` 的终端运行 `node server.mjs`。也可在项目根目录复制 `.env.example` 为 `.env`，填写后执行 `node --env-file=.env server.mjs`。本地文件以明文保存，注意限制访问。
+- 已安装 Docker Compose 时，在项目根目录执行 `docker compose up -d --build`。它读取当前环境或 `.env`，默认只发布本机端口。执行 `docker compose down` 可停止。
+- 不用真实 Key 体验面板时，安装 Python 3 和 Node.js 后运行 `node scripts/demo.mjs`，打开 [演示地址](http://127.0.0.1:18787/)。演示数据来自上游模拟服务。
+
+### 网关与访问边界
+
+默认目标为上游插件的 `https://st8tp3ajl0df3n8b8l8qu.apigateway-cn-beijing.volceapi.com`。请求只会发到启动时指定的网关。可选的 `GATEWAY_BASE_URL` 必须是可信的 HTTPS 地址，且支持 BlueRegion 的 `/v1/usage/*` 协议。普通 OpenAI 兼容地址未必支持。请勿向不可信网关发送 Key。
+
+浏览器仅访问本站，由服务端为 9 个只读接口附加鉴权头。服务不记录请求体和密钥，不跟随重定向。看板的用量快照仅保留在当前页面，偏好和限额保存在浏览器。镜像内置 [Apache ECharts 5.5.0](https://github.com/apache/echarts/tree/5.5.0)，相关许可和声明在 `vendor/`。
+
+**看板没有独立登录。能访问它的人可以查看个人用量和模型目录。** 保留回环绑定。如需远程访问，请先在反向代理上配置 HTTPS 和身份验证，并把访问域名（不带协议和端口）传入 `PUBLIC_HOST`，保留原始 Host。域名校验不代替身份验证。容器内监听 8787，Compose 的 `PORT` 只改变宿主机端口。
+
+- `GET /healthz` 仅检查服务是否运行，不向网关发请求。
+- `GET /v1/usage/summary?window=today` 用于核实真实访问。401 时检查 Key，403 时检查网关限制，429 时稍后重试，502/504 时检查网络和网关。
+
+## 自动测试和镜像发布
+
+推送到 `main` 后，[工作流](.github/workflows/docker.yml) 运行前后端测试、模拟网关联调和容器启动测试。通过后发布 Linux amd64 和 arm64 镜像，并更新 `latest` 和提交标签。拉取请求只运行测试。可在 Actions 手动重跑。自动发布不会替换已运行的容器。
+
+发布账号为 `otrewyi191`，仓库 Actions Secret `DOCKERHUB_TOKEN` 需要 Docker Hub 的读写令牌。构建和发布都不使用 LLM Key。自行派生时请同步修改工作流中的仓库判断、账号和镜像名。
+
+---
+
+# 上游说明 · 独立 HTML 和插件
+
+以下保留原项目的独立使用方式。直接打开 HTML 会使用原版浏览器端凭据配置，与上面的服务端模式分开。
 
 面向 LLM API 网关最终用户的**轻量级个人运营小系统**：用户只需持有自己的 API Key，即可查询个人 Token 用量、趋势、模型分布等数据，并通过一个零构建的静态 HTML 面板可视化呈现。
 

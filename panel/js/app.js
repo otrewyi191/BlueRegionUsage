@@ -1,4 +1,5 @@
 /**
+ * 服务端版改动：凭据由运行环境管理，设置抽屉只管理展示选项。
  * 视图切换、数据编排、手动刷新
  * 视图：#view-onboarding（引导）/ #view-panel（面板）
  * token 口径：req_tokens 含缓存命中（OpenAI 规范），展示拆分为
@@ -176,6 +177,10 @@
 
   /** 401：整页退回引导视图并红字提示 */
   function backToOnboarding(msg) {
+    if (window.BRU_SERVER) {
+      showHeaderNotice('网关鉴权失败（401）。请在服务端检查 API_KEY 和网关地址，重启服务后刷新。');
+      return;
+    }
     // DSH 集成：401 时保留已填写的网关地址与 Key，避免用户重新输入全部配置。
     // 独立页面保持原有行为（不预填，由用户重新输入）。
     if (typeof window.__BRU_PERSIST__ === 'function' && state.cfg) {
@@ -4285,7 +4290,8 @@
     $('set-daily-limit').value = cfg.dailyCreditLimit == null ? '' : cfg.dailyCreditLimit;
     $('set-weekly-limit').value = cfg.weeklyCreditLimit == null ? '' : cfg.weeklyCreditLimit;
     $('set-monthly-limit').value = cfg.monthlyCreditLimit == null ? '' : cfg.monthlyCreditLimit;
-    $('set-masked').textContent = cfg.apiKey ? '当前 Key：' + F.maskKey(cfg.apiKey) : '';
+    $('set-masked').textContent = window.BRU_SERVER ? '网关和 API Key 由服务端管理' :
+      (cfg.apiKey ? '当前 Key：' + F.maskKey(cfg.apiKey) : '');
     var autoTip = $('set-auto-refresh-tip');
     if (autoTip) {
       var mins = autoRefreshMinutes();
@@ -4353,8 +4359,8 @@
 
   function drawerCollect() {
     return {
-      gatewayBaseUrl: $('set-url').value.trim(),
-      apiKey: $('set-key').value.trim(),
+      gatewayBaseUrl: window.BRU_SERVER ? window.location.origin : $('set-url').value.trim(),
+      apiKey: window.BRU_SERVER ? '' : $('set-key').value.trim(),
       trendDays: Number($('set-trenddays').value),
       theme: $('set-theme').value,
       numberStyle: $('set-numstyle').value,
@@ -4487,7 +4493,8 @@
     });
 
     $('set-clear').addEventListener('click', function () {
-      if (typeof confirm === 'function' && !confirm('确定要清除已保存的配置吗？清除后需要重新填写网关地址与 API Key。')) return;
+      if (typeof confirm === 'function' && !confirm(window.BRU_SERVER ? '恢复默认显示和限额设置？' :
+          '确定要清除已保存的配置吗？清除后需要重新填写网关地址与 API Key。')) return;
       clearTimeout(drawerSaveTimer);
       drawerSaveTimer = null;
       var persist = typeof window.__BRU_PERSIST__ === 'function';
@@ -4571,7 +4578,18 @@
     // DSH 集成：桌面版 GUI 固定使用回环 http 地址，此时明文风险只在本机，不再提示；
     // 通过局域网地址打开时仍保留原提示。独立页面保持原有行为（含本地 http）。
     var loopbackHost = /^(127(?:\.\d{1,3}){3}|localhost|\[::1\]|::1)$/.test(location.hostname || '');
-    if (location.protocol === 'http:' &&
+    if (window.BRU_SERVER) {
+      ['set-url', 'set-key'].forEach(function (id) {
+        $(id).disabled = true;
+        $(id).closest('label').style.display = 'none';
+      });
+      $('drawer').querySelector('.drawer-tip').textContent = '浏览器仅保存显示和限额设置。更换 Key 请在服务端修改环境变量并重启。';
+      $('set-clear').textContent = '恢复默认设置';
+      if (location.protocol === 'http:' && !loopbackHost) {
+        $('insecure-banner').textContent = '用量数据正在通过 HTTP 传输，请使用带身份验证的 HTTPS 访问。';
+        show($('insecure-banner'));
+      }
+    } else if (location.protocol === 'http:' &&
       (typeof window.__BRU_PERSIST__ !== 'function' || !loopbackHost)) show($('insecure-banner'));
 
     // Credit 计量口径升级公告：点击关闭并记忆（一次性提示）。
@@ -4728,6 +4746,10 @@
 
     // 配置加载与校验：localStorage > config.js
     var cfg = C.load();
+    if (window.BRU_SERVER && !C.validate(cfg).ok) {
+      C.clearLocal();
+      cfg = C.load();
+    }
     // 本地系数覆盖只来自 config.js，进面板 / 走引导两条路都带着
     state.creditOverrides = (cfg.creditOverrides && typeof cfg.creditOverrides === 'object') ? cfg.creditOverrides : {};
     var v = C.validate(cfg);

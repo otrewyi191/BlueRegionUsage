@@ -1,11 +1,12 @@
 /**
+ * 服务端版改动：网关固定为本站，前端不持有或保存鉴权信息。
  * 配置读取 / 校验 / localStorage 覆盖
  * 优先级：localStorage > config.js（window.APP_CONFIG）
  */
 (function () {
   'use strict';
 
-  var STORAGE_KEY = 'blueregion-usage.config.v1';
+  var STORAGE_KEY = window.BRU_SERVER ? 'blueregion-usage.preferences.v1' : 'blueregion-usage.config.v1';
 
   /** 自动刷新可选档位（分钟），0 表示关闭；两档：120（高）/ 480（低），不设更密的档位以免触发网关限流 */
   var AUTO_REFRESH_STEPS = [0, 120, 480];
@@ -63,6 +64,10 @@
         merged[k] = DEFAULTS[k];
       }
     });
+    if (window.BRU_SERVER) {
+      merged.gatewayBaseUrl = window.location.origin;
+      merged.apiKey = '';
+    }
     return merged;
   }
 
@@ -88,7 +93,7 @@
       }
     }
 
-    if (!(cfg.apiKey || '').trim()) {
+    if (!window.BRU_SERVER && !(cfg.apiKey || '').trim()) {
       errors.push('API Key（apiKey）必填');
     }
 
@@ -149,6 +154,11 @@
    *  DSH 集成：同时镜像到 Host 侧配置文件（__BRU_PERSIST__），
    *  因为桌面版每次启动使用不同的随机端口，localStorage 的 origin 不稳定。 */
   function saveLocal(cfg) {
+    if (window.BRU_SERVER) {
+      cfg = Object.assign({}, cfg);
+      delete cfg.apiKey;
+      delete cfg.gatewayBaseUrl;
+    }
     var stored = false;
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
