@@ -1,0 +1,90 @@
+{
+  "manifestVersion": 2,
+  "id": "bru-usage",
+  "name": "BlueRegion Usage",
+  "version": "0.1.0",
+  "description": "蓝区火山网关个人 LLM API 用量面板：今日 KPI、日/周/月 Credit 限额进度、模型明细、状态栏与限额通知。",
+  "license": "Apache-2.0",
+  "repository": "https://gitcode.com/solcao/BlueRegionUsage",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "usage",
+        "title": "BlueRegion Usage",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "usage",
+        "title": "BlueRegion Usage：查询用量报告"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "usage",
+        "text": "蓝区 --",
+        "icon": "gauge",
+        "tooltip": "BlueRegion Usage 蓝区火山 API 用量（点击查看报告）",
+        "command": "usage"
+      }
+    ],
+    "settings": [
+      {
+        "key": "baseUrl",
+        "title": "网关地址",
+        "description": "蓝区火山 API 网关根地址（不含 /v1）；留空使用内置默认网关。",
+        "type": "string",
+        "default": "",
+        "placeholder": "https://...volceapi.com"
+      },
+      {
+        "key": "dailyCreditLimit",
+        "title": "日 Credit 限额",
+        "description": "今日 Credit 限额；0 或留空表示不限额。",
+        "type": "number",
+        "minimum": 0,
+        "placeholder": "不限额"
+      },
+      {
+        "key": "weeklyCreditLimit",
+        "title": "周 Credit 限额",
+        "description": "本周 Credit 限额；0 或留空表示不限额。",
+        "type": "number",
+        "minimum": 0,
+        "placeholder": "不限额"
+      },
+      {
+        "key": "monthlyCreditLimit",
+        "title": "月 Credit 限额",
+        "description": "本月 Credit 限额；0 或留空表示不限额。",
+        "type": "number",
+        "minimum": 0,
+        "placeholder": "不限额"
+      },
+      {
+        "key": "refreshMinutes",
+        "title": "自动刷新间隔（分钟）",
+        "description": "状态栏、面板后台推送与限额提醒的刷新间隔，最小 1，默认 10。",
+        "type": "integer",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 120
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "settings:own" },
+    { "kind": "secrets:own" },
+    { "kind": "storage:own" },
+    { "kind": "notifications:show" }
+  ]
+}

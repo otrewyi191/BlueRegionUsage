@@ -1,0 +1,35 @@
+# ===== 用户私有配置（含 API Key，严禁提交；仅锚定 panel 根下的 config.js，勿误伤 js/config.js 核心模块）=====
+/panel/config.js
+.env
+.env.*
+!.env.example
+
+# ===== 数据与产物 =====
+*.db
+*.sqlite
+deploy.zip
+*.log
+release/
+
+# ===== 构建产物（由 dsh-plugin/build.js 生成，不入库；安装前先 `node build.js`）=====
+/dsh-plugin/build/
+
+# ===== 非开源范围的函数与交接文档（models 与具体模型目录/计量系数耦合，echo 为一次性探针，HANDOFF 为会话交接）=====
+functions/models/
+functions/echo/
+HANDOFF.md
+
+# ===== 厂商折扣表（商务敏感，严禁提交；模板见 discount.example.json）=====
+/functions/ops/discount.json
+
+# ===== Python =====
+__pycache__/
+*.pyc
+
+# ===== 系统 =====
+.DS_Store
+Thumbs.db
+.idea/*
+
+# ===== 用户私有配置（含真实 API Key，严禁入库；panel 端密钥见上方 /panel/config.js 条目）=====
+opencode.json

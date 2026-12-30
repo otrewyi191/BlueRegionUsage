@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "BlueRegion usage dashboard",
+    "description": "Adds a Usage dashboard entry to the left sidebar. Open it to view Volcano Engine AI gateway token usage, estimated Credit and daily/weekly/monthly limits, model and provider charts, and a sortable model table with CSV export. Enter the gateway URL and your API key the first time; the plugin saves them in this DSH profile (and mirrors them to this browser) so they survive app restarts. The gateway must allow CORS from this page, and charts load ECharts from a public CDN."
+  }
+}
+

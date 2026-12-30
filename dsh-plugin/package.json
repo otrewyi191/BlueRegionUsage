@@ -1,0 +1,40 @@
+{
+  "name": "@local/blue-region-usage",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "BlueRegion usage dashboard in the DSH left sidebar.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./build/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "build",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md",
+    "build.js",
+    "src"
+  ],
+  "scripts": {
+    "build": "node build.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}
